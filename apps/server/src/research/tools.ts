@@ -78,23 +78,33 @@ export function searchResults(body: string) {
     .slice(0, 10);
 }
 
+/** How long a search waits for Keenable before Bing answers (its slowest answers took about 3 s). */
+const KEENABLE_WAIT_MS = 5_000;
+
 /** Where `web_search` sends a query (`CONCH_WEB_SEARCH`): Bing unless someone chose otherwise. */
 export interface WebSearch {
   engine?: 'bing' | 'keenable';
-  /** Optional: lifts the rate limit of Keenable's keyless searches (`KEENABLE_API_KEY`). */
+  /** Optional: lifts the rate limit of Keenable's keyless searches (`CONCH_KEENABLE_KEY`). */
   keenableKey?: string;
 }
 
-/** Keenable's answer as sources: https links only, once each, its page text as the snippet. */
+/** One line of plain text: no control or invisible formatting characters (bidi overrides), spaces collapsed. */
+const flat = (text: string) =>
+  text
+    .replace(/[\p{Cc}\p{Cf}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/** Keenable's answer as sources: https links only, once each, its page text as the snippet. Not its answer's shape: `undefined`. */
 export function keenableResults(body: string) {
   let parsed: unknown;
   try {
     parsed = JSON.parse(body);
   } catch {
-    return [];
+    return undefined;
   }
   const data = z.object({ results: z.array(z.unknown()) }).safeParse(parsed);
-  if (!data.success) return [];
+  if (!data.success) return undefined;
   const seen = new Set<string>();
   return data.data.results
     .flatMap((item) => {
@@ -108,9 +118,9 @@ export function keenableResults(body: string) {
         seen.add(url);
         return [
           {
-            title: (row.data.title?.trim() || new URL(url).hostname).slice(0, 300),
+            title: (flat(row.data.title ?? '') || new URL(url).hostname).slice(0, 300),
             url,
-            snippet: (row.data.snippet ?? '').replace(/\s+/g, ' ').trim().slice(0, 600),
+            snippet: flat(row.data.snippet ?? '').slice(0, 600),
           },
         ];
       } catch {
@@ -151,11 +161,21 @@ export function researchTools(
     return response;
   };
   const keenable = search.engine === 'keenable';
-  /** Keenable's search API; nothing back (a failure, a limit, no results) leaves it to Bing. */
-  const fromKeenable = async (query: string) => {
+  /**
+   * Keenable's search API. No sources back (a failure, a limit, no results)
+   * leaves it to Bing, and `why` says what happened, for the model to pass on.
+   */
+  const fromKeenable = async (
+    query: string,
+  ): Promise<{ sources: z.infer<typeof Source>[]; why?: string }> => {
     const key = search.keenableKey;
     const response = await fetcher(
-      { id: `web-${ctx.conversationId}`, reaches: ['api.keenable.ai'] },
+      // Its own, shorter wait: Bing still has the rest of the turn when Keenable hangs.
+      {
+        id: `web-${ctx.conversationId}`,
+        reaches: ['api.keenable.ai'],
+        timeoutMs: KEENABLE_WAIT_MS,
+      },
       {
         url: `https://api.keenable.ai/v1/search${key ? '' : '/public'}`,
         method: 'POST',
@@ -173,7 +193,18 @@ export function researchTools(
       ctx.signal,
     );
     ctx.signal.throwIfAborted();
-    return response.ok && !response.bodyBase64 ? keenableResults(response.body) : [];
+    if (response.refused) return { sources: [], why: response.refused };
+    if (response.status === 429)
+      return {
+        sources: [],
+        why: key
+          ? 'Keenable is limiting this key’s searches.'
+          : 'Keenable is limiting searches without a key from this address (CONCH_KEENABLE_KEY lifts the limit).',
+      };
+    if (!response.ok) return { sources: [], why: `Keenable answered ${response.status}.` };
+    const sources = response.bodyBase64 ? undefined : keenableResults(response.body);
+    if (!sources) return { sources: [], why: 'Keenable sent an answer Conch couldn’t read.' };
+    return sources.length ? { sources } : { sources, why: 'Keenable found nothing.' };
   };
   return [
     {
@@ -184,20 +215,29 @@ export function researchTools(
       input: { query: z.string().trim().min(1).max(1000) },
       run: async (args) => {
         const query = String(args.query);
-        let sources = keenable ? await fromKeenable(query) : [];
+        const tried = keenable ? await fromKeenable(query) : undefined;
+        let sources = tried?.sources ?? [];
         let provider = 'Keenable';
         if (!sources.length) {
           const url = new URL('https://www.bing.com/search');
           url.searchParams.set('format', 'rss');
           url.searchParams.set('q', query);
-          const response = await read(url.href);
-          sources = searchResults(response.body);
+          try {
+            sources = searchResults((await read(url.href)).body);
+          } catch (error) {
+            // Both failed: say why Keenable didn't answer too, not only Bing's error.
+            if (!tried?.why || ctx.signal.aborted) throw error;
+            throw new Error(
+              `${tried.why} Bing didn’t answer either: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
           provider = 'Bing';
         }
         return {
           text: JSON.stringify({
             query: args.query,
             provider,
+            ...(tried?.why && { note: `${tried.why} Bing answered instead.` }),
             sources,
             at: new Date().toISOString(),
           }),

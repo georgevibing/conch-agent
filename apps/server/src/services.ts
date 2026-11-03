@@ -1443,7 +1443,7 @@ export class Services {
               ...this.files.tools(ctx, () => this.#fileAccess(ctx)),
               ...researchTools(ctx, fetchPublicWeb, {
                 engine: config.CONCH_WEB_SEARCH,
-                keenableKey: config.KEENABLE_API_KEY,
+                keenableKey: config.CONCH_KEENABLE_KEY,
               }),
               weatherTool(ctx, fetchPublicWeb),
               ...chartTools(),
