@@ -38,6 +38,10 @@ describe('the words for the environment', () => {
       expect(about.about.length, name).toBeGreaterThan(20);
   });
 
+  it('names every variable CONCH_…, so no agent Conch starts can read it', () => {
+    for (const name of Object.keys(Env.shape)) expect(name).toMatch(/^CONCH_/);
+  });
+
   it('says what happens when a variable with no default is left unset', () => {
     const parsed = Env.parse({});
     for (const [name, about] of Object.entries(ENV_ABOUT)) {
